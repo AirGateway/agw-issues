@@ -1,0 +1,127 @@
+name: Issue bot
+
+# Works on new issues and opens draft PRs for them in the AirGateway code repos. See .github/issue-bot/README.md.
+
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Number of the issue to work on
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+env:
+  # The airgateway-bug-fixer GitHub App. The Client ID is public; the private key is a secret.
+  APP_CLIENT_ID: Iv23liwVXJG4uJhwA3zI
+
+jobs:
+  work:
+    # Skips most events without starting a runner. start.sh makes the actual decision.
+    if: >-
+      (github.event_name == 'issues' && (github.event.action == 'opened' || github.event.label.name == 'claude')) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+        github.event.comment.user.type != 'Bot' && contains(github.event.issue.labels.*.name, 'claude:needs-info')) ||
+      github.event_name == 'workflow_dispatch'
+    # One run per issue at a time. A run started while another works on the same issue waits, then finds the issue
+    # already claimed by its claude:* label. Set on the job, so events the `if` skips never wait in this queue.
+    concurrency:
+      group: issue-bot-${{ github.event.issue.number || inputs.issue }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      ISSUE: ${{ github.event.issue.number || inputs.issue }}
+      EVENT: ${{ github.event_name }}-${{ github.event.action }}
+      COMMENTER: ${{ github.event.comment.user.login }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      GOPRIVATE: github.com/AirGateway/*
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get the App's token
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ env.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: AirGateway
+
+      - name: Check and claim the issue
+        id: start
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          BOT_LOGIN: ${{ steps.token.outputs.app-slug }}[bot]
+        run: bash .github/issue-bot/start.sh
+
+      - name: Set up git, Go, Node and mise
+        if: steps.start.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
+        run: |
+          # git, and Go fetching private modules, reach the AirGateway repos with the App's token.
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git config --global --add url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "git@github.com:"
+          # Commits show up as made by the App.
+          id=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          git config --global user.name "${APP_SLUG}[bot]"
+          git config --global user.email "${id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          curl -fsSL https://mise.run | sh
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+          echo "MISE_YES=1" >>"$GITHUB_ENV"
+          echo "MISE_TRUSTED_CONFIG_PATHS=$GITHUB_WORKSPACE/work" >>"$GITHUB_ENV"
+
+      - uses: actions/setup-go@v7
+        if: steps.start.outputs.proceed == 'true'
+        with:
+          go-version: stable
+          cache: false
+
+      - uses: actions/setup-node@v7
+        if: steps.start.outputs.proceed == 'true'
+        with:
+          node-version: 22
+
+      # The App's token lasts an hour, so Claude has to be done in 50 minutes.
+      - name: Work on the issue
+        id: claude
+        if: steps.start.outputs.proceed == 'true'
+        timeout-minutes: 50
+        uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ steps.token.outputs.token }}
+          prompt: |
+            You are the AirGateway issue bot, working on issue #${{ env.ISSUE }} of AirGateway/agw-issues.
+            Read .github/issue-bot/instructions.md and follow it. The issue is in work/issue.md, the repos you may
+            change are listed in work/repos.txt, and your result goes in work/result.json.
+          claude_args: >-
+            --model opus
+            --allowedTools Bash,Read,Write,Edit,Glob,Grep,TodoWrite
+
+      # A new token, in case Claude used up most of the first one's hour.
+      - name: Get a new token for the report
+        id: report-token
+        if: always() && steps.start.outputs.proceed == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ env.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: AirGateway
+
+      - name: Report on the issue and in Slack
+        if: always() && steps.start.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.report-token.outputs.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: bash .github/issue-bot/finish.sh
